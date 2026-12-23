@@ -7,6 +7,9 @@
 #   bash relay.sh                       # 打开管理菜单
 #   bash relay.sh <目标IP> <目标端口> [本机监听端口]   # 直接应用
 #   bash relay.sh --remove              # 卸载全部规则与服务
+#   bash relay.sh --status              # 非交互查看状态
+#   bash relay.sh --test                # 非交互测试连通性
+#   FORCE=1 bash relay.sh ...           # 端口被占时强制覆盖
 # ============================================================
 set -euo pipefail
 
@@ -38,6 +41,40 @@ ensure_deps() {
   fi
 
   command -v iptables >/dev/null 2>&1 || die "iptables 未安装且自动安装失败；手动执行: apt update && apt install -y iptables"
+
+  # 顺带装持久化工具；装不上也不影响（开机自愈服务会重新落规则）
+  if [[ ${#missing[@]} -gt 0 ]] && ! command -v netfilter-persistent >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iptables-persistent >/dev/null 2>&1 || true
+  fi
+}
+
+# 取本机公网 IPv4：依次试几个接口，都失败则用默认路由源地址兜底
+get_pub_ip() {
+  local ip=""
+  local url
+  for url in https://ifconfig.me https://api.ip.sb/ip https://icanhazip.com; do
+    ip="$(curl -4 -fsS --max-time 4 "$url" 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$ip"; return 0; fi
+  done
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="src"){print $(i+1); exit}}' || true)"
+  if [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$ip"; fi
+  return 0
+}
+
+# 目标填域名时解析成 IPv4（iptables 的 DNAT 只认 IP）
+resolve_ipv4() {
+  local target="$1" resolved=""
+  if [[ "$target" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then echo "$target"; return 0; fi
+  resolved="$(getent ahostsv4 "$target" 2>/dev/null | awk 'NR==1{print $1}' || true)"
+  if [[ -z "$resolved" ]]; then echo "$target"; return 1; fi
+  echo "$resolved"
+}
+
+# 本机端口是否已被监听（占用时 DNAT 会抢占该端口，原服务收不到包）
+port_in_use() {
+  local port="$1"
+  command -v ss >/dev/null 2>&1 || return 1
+  ss -lntH 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${port}$"
 }
 
 # 删除本脚本上次留下的规则（按 comment 标签匹配，幂等）
@@ -66,6 +103,20 @@ apply_relay() {
   [[ -n "$tip" && -n "$tport" ]] || die "目标 IP / 端口不能为空"
   [[ "$tport" =~ ^[0-9]+$ && "$rport" =~ ^[0-9]+$ ]] || die "端口必须是数字"
   (( tport >= 1 && tport <= 65535 && rport >= 1 && rport <= 65535 )) || die "端口超出 1-65535"
+
+  # 目标支持写域名，解析成 IPv4 再进 DNAT
+  local real_ip
+  real_ip="$(resolve_ipv4 "$tip")" || die "目标地址无法解析: $tip"
+  if [[ "$real_ip" != "$tip" ]]; then
+    echo "[i] 目标域名 $tip 解析为 $real_ip"
+    tip="$real_ip"
+  fi
+  [[ "$tip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "目标 IP 格式不对: $tip"
+
+  # 本机端口被别的服务占着时提醒（DNAT 会抢走该端口的入站流量）
+  if port_in_use "$rport" && [[ "${FORCE:-0}" != "1" ]]; then
+    die "本机端口 $rport 已被占用；换个端口，或 FORCE=1 bash relay.sh ... 强制覆盖"
+  fi
 
   local iface="${IFACE:-$(ip -4 route show default | awk '{print $5}' | head -1)}"
   [[ -n "$iface" ]] || die "找不到默认网卡"
@@ -154,7 +205,7 @@ UNIT_EOF
 
   # 7) 打印结果
   local pub_ip
-  pub_ip="$(curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || true)"
+  pub_ip="$(get_pub_ip)"
   echo
   echo "================ 中转已生效 ================"
   echo "本机公网 IP : ${pub_ip:-<填你自己的美国IP>}"
@@ -196,20 +247,28 @@ show_status() {
     echo " 尚未配置中转"
   fi
   local n
-  n=$(iptables -t nat -S 2>/dev/null | grep -cE -- "--comment \"?${TAG}\"?" || true)
-  echo " nat 规则数  : ${n}"
-  n=$(iptables -S FORWARD 2>/dev/null | grep -cE -- "--comment \"?${TAG}\"?" || true)
-  echo " FORWARD 规则: ${n}"
+  if command -v iptables >/dev/null 2>&1; then
+    n=$(iptables -t nat -S 2>/dev/null | grep -cE -- "--comment \"?${TAG}\"?" || true)
+    echo " nat 规则数  : ${n}"
+    n=$(iptables -S FORWARD 2>/dev/null | grep -cE -- "--comment \"?${TAG}\"?" || true)
+    echo " FORWARD 规则: ${n}"
+  else
+    echo " 规则        : iptables 未安装"
+  fi
   if command -v systemctl >/dev/null 2>&1; then
     echo " 自愈服务    : $(systemctl is-active relay-reapply.service 2>/dev/null || echo unknown)"
   fi
   local pub_ip
-  pub_ip="$(curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || true)"
+  pub_ip="$(get_pub_ip)"
   echo " 本机公网 IP : ${pub_ip:-未知}"
   echo "=========================================="
-  echo "规则明细:"
-  iptables -t nat -S | grep -E -- "--comment \"?${TAG}\"?" || true
-  iptables -S FORWARD | grep -E -- "--comment \"?${TAG}\"?" || true
+  if command -v iptables >/dev/null 2>&1; then
+    echo "规则明细:"
+    iptables -t nat -S | grep -E -- "--comment \"?${TAG}\"?" || true
+    iptables -S FORWARD | grep -E -- "--comment \"?${TAG}\"?" || true
+  else
+    echo "iptables 未安装（选 1 应用时会自动安装）"
+  fi
 }
 
 # ---------------- 连通性测试 ----------------
@@ -227,7 +286,7 @@ test_link() {
     else
       echo "      [x] TCP 不可达（目标机防火墙/端口/网络）"
     fi
-    pub_ip="$(curl -4 -s --max-time 5 ifconfig.me 2>/dev/null || true)"
+    pub_ip="$(get_pub_ip)"
     echo "[2/2] 外部验证命令（在客户端机器执行）:"
     echo "      curl -m 6 -vk --noproxy '*' telnet://${pub_ip:-本机公网IP}:${RELAY_PORT}"
     echo "      出现 Connected 即入站+转发正常；云安全组需放行 ${RELAY_PORT}/tcp" )
@@ -255,7 +314,8 @@ menu_add() {
     return 0
   fi
 
-  apply_relay "$tip" "$tport" "$rport" || echo "[x] 应用失败，检查上面的报错"
+  # 子 shell 里执行，避免 die 直接把整个菜单退出
+  ( apply_relay "$tip" "$tport" "$rport" ) || echo "[x] 应用失败，检查上面的报错"
   read -r -p "按回车返回菜单..." _ || true
 }
 
@@ -300,10 +360,20 @@ menu() {
 }
 
 # ---------------- 入口 ----------------
-if [[ "${1:-}" == "--remove" ]]; then
-  remove_relay
-  exit 0
-fi
+case "${1:-}" in
+  --remove|--uninstall)
+    remove_relay
+    exit 0
+    ;;
+  --status)
+    show_status
+    exit 0
+    ;;
+  --test)
+    test_link
+    exit 0
+    ;;
+esac
 
 if [[ $# -ge 2 ]]; then
   apply_relay "$1" "$2" "${3:-$2}"

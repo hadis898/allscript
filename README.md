@@ -23,6 +23,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/hadis898/allscript/refs/head
   - 卸载：`bash relay.sh --remove`
   - 依赖：Debian 10+/Ubuntu 20.04+，root；缺 iptables/iproute2 时脚本会自动 apt 安装；自动开 ip_forward、配 DNAT/MASQUERADE、插 FORWARD 规则、持久化、装开机自愈服务
   - 带交互菜单：新增/修改、查看状态、测试连通性、卸载
+  - 支持目标填域名（自动解析）、本机端口占用检测、公网 IP 多源探测、`--status` / `--test` 非交互模式
 
 # 更新日志
 2026.12.23
