@@ -2,7 +2,7 @@
 
 # 系统工具一键管理脚本
 # 作者：哈迪斯
-# 版本：1.1.0
+# 版本：1.2.0
 # 功能：提供系统工具的快速配置与管理
 
 # 颜色常量
@@ -85,6 +85,7 @@ show_menu() {
     echo -e "${GREEN}1. BBR-WARP设置${PLAIN}"
     echo -e "${GREEN}2. 开启BBR+root登录+密码设置${PLAIN}"
     echo -e "${GREEN}3. 清除Linux所有操作痕迹${PLAIN}"
+    echo -e "${GREEN}4. 一键TCP中转(填目标IP端口)${PLAIN}"
     echo -e "${GREEN}0. 退出脚本${PLAIN}"
     echo -e "${GREEN}=====================================${PLAIN}"
 }
@@ -107,6 +108,9 @@ main() {
                 ;;
             3)
                 download_script "clear_all_logs.sh"
+                ;;
+            4)
+                download_script "relay.sh"
                 ;;
             0)
                 log_info "感谢使用，再见！"
