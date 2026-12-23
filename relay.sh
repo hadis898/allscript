@@ -70,6 +70,13 @@ resolve_ipv4() {
   echo "$resolved"
 }
 
+# 网卡上绑定的 IPv4（入站地址）；存在 WARP/透明代理时它和出口 IP 不是一个
+get_iface_ip() {
+  local iface="$1" ip=""
+  ip="$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk 'NR==1{sub(/\/.*/,"",$4); print $4}' || true)"
+  echo "$ip"
+}
+
 # 本机端口是否已被监听（占用时 DNAT 会抢占该端口，原服务收不到包）
 port_in_use() {
   local port="$1"
@@ -204,16 +211,21 @@ UNIT_EOF
   systemctl start relay-reapply.service >/dev/null 2>&1 || true
 
   # 7) 打印结果
-  local pub_ip
+  local pub_ip if_ip
   pub_ip="$(get_pub_ip)"
+  if_ip="$(get_iface_ip "$iface")"
   echo
   echo "================ 中转已生效 ================"
-  echo "本机公网 IP : ${pub_ip:-<填你自己的美国IP>}"
+  echo "本机入站 IP : ${if_ip:-未知}   (网卡 $iface，客户端填这个)"
+  echo "出口公网 IP : ${pub_ip:-未知}   (走 WARP/代理时和入站不同，只用于出站)"
   echo "监听端口    : ${rport}"
   echo "转发到      : ${tip}:${tport}"
   echo
-  echo "客户端链接  : 把地址改成上面的公网 IP，端口改成 ${rport}"
-  echo "自测命令    : curl -m 6 -vk --noproxy '*' telnet://${pub_ip:-本机公网IP}:${rport}"
+  echo "客户端链接  : 把地址改成 ${if_ip:-<本机入站IP>}，端口改成 ${rport}"
+  echo "自测命令    : curl -m 6 -vk --noproxy '*' telnet://${if_ip:-本机入站IP}:${rport}"
+  if [[ "$if_ip" =~ ^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.) ]]; then
+    echo "[!] 入站 IP 是私网地址：本机在云 NAT 后面，客户端要用控制台里的公网 IP"
+  fi
   echo "==========================================="
   echo
   echo "当前 relay 规则:"
@@ -258,9 +270,12 @@ show_status() {
   if command -v systemctl >/dev/null 2>&1; then
     echo " 自愈服务    : $(systemctl is-active relay-reapply.service 2>/dev/null || echo unknown)"
   fi
-  local pub_ip
+  local pub_ip ifname if_ip=""
   pub_ip="$(get_pub_ip)"
-  echo " 本机公网 IP : ${pub_ip:-未知}"
+  ifname=$(grep -E '^IFACE=' "$CONF" 2>/dev/null | cut -d= -f2- || true)
+  if [[ -n "$ifname" ]]; then if_ip="$(get_iface_ip "$ifname")"; fi
+  echo " 本机入站 IP : ${if_ip:-未知}"
+  echo " 出口公网 IP : ${pub_ip:-未知}"
   echo "=========================================="
   if command -v iptables >/dev/null 2>&1; then
     echo "规则明细:"
@@ -287,8 +302,9 @@ test_link() {
       echo "      [x] TCP 不可达（目标机防火墙/端口/网络）"
     fi
     pub_ip="$(get_pub_ip)"
-    echo "[2/2] 外部验证命令（在客户端机器执行）:"
-    echo "      curl -m 6 -vk --noproxy '*' telnet://${pub_ip:-本机公网IP}:${RELAY_PORT}"
+    if_ip="$(get_iface_ip "${IFACE:-}")"
+    echo "[2/2] 外部验证命令（在客户端机器执行，填本机入站 IP）:"
+    echo "      curl -m 6 -vk --noproxy '*' telnet://${if_ip:-$pub_ip}:${RELAY_PORT}"
     echo "      出现 Connected 即入站+转发正常；云安全组需放行 ${RELAY_PORT}/tcp" )
 }
 
