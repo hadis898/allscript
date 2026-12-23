@@ -18,7 +18,27 @@ UNIT="/etc/systemd/system/relay-reapply.service"
 die() { echo "[x] $*" >&2; exit 1; }
 
 [[ ${EUID:-$(id -u)} -eq 0 ]] || die "需要 root 运行"
-command -v iptables >/dev/null 2>&1 || die "缺少 iptables"
+
+# 自动安装缺失依赖（Debian / Ubuntu）
+APT_UPDATED=0
+ensure_deps() {
+  local missing=()
+  command -v iptables >/dev/null 2>&1 || missing+=(iptables)
+  command -v ip >/dev/null 2>&1 || missing+=(iproute2)
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    echo "[i] 缺少 ${missing[*]}，尝试自动安装..."
+    if command -v apt-get >/dev/null 2>&1; then
+      if [[ "$APT_UPDATED" -eq 0 ]]; then
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        APT_UPDATED=1
+      fi
+      DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  command -v iptables >/dev/null 2>&1 || die "iptables 未安装且自动安装失败；手动执行: apt update && apt install -y iptables"
+}
 
 # 删除本脚本上次留下的规则（按 comment 标签匹配，幂等）
 del_tagged() {
@@ -40,6 +60,8 @@ save_rules() {
 # ---------------- 应用中转 ----------------
 apply_relay() {
   local tip="$1" tport="$2" rport="$3"
+
+  ensure_deps
 
   [[ -n "$tip" && -n "$tport" ]] || die "目标 IP / 端口不能为空"
   [[ "$tport" =~ ^[0-9]+$ && "$rport" =~ ^[0-9]+$ ]] || die "端口必须是数字"
